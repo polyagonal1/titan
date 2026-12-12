@@ -84,6 +84,12 @@ impl<R: Read> Lexer<R> {
 
 						break;
 					},
+					b'$' => {
+						self.tokens.push_back(Token::EqualsSign);
+						*finished_parsing = true;
+
+						break;
+					}
 					b';' => {
 						self.tokens.push_back(Token::Semicolon);
 						*finished_parsing = true;
@@ -97,7 +103,12 @@ impl<R: Read> Lexer<R> {
 						break;
 					}
 					other => {
-						return Some(Err(LexingError::UnexpectedToken(*other as char)))
+						let other = *other;
+						for _ in 0..spaces_passed {
+							self.buffer.pop_front();
+						}
+						self.buffer.pop_front();
+						return Some(Err(LexingError::UnexpectedToken(other as char)))
 					}
 				},
 				LexerState::NotParsingAnything => match c {
@@ -120,6 +131,13 @@ impl<R: Read> Lexer<R> {
 						self.buffer.pop_front();
 						return Some(Ok(Token::EqualsSign))
 					},
+					b'$' => {
+						for _ in 0..spaces_passed {
+							self.buffer.pop_front();
+						}
+						self.buffer.pop_front();
+						return Some(Ok(Token::DollarSign))
+					},
 					b';' => {
 						for _ in 0..spaces_passed {
 							self.buffer.pop_front();
@@ -135,7 +153,12 @@ impl<R: Read> Lexer<R> {
 						return Some(Ok(Token::Newline))
 					},
 					other => {
-						return Some(Err(LexingError::UnexpectedToken(*other as char)))
+						let other = *other;
+						for _ in 0..spaces_passed {
+							self.buffer.pop_front();
+						}
+						self.buffer.pop_front();
+						return Some(Err(LexingError::UnexpectedToken(other as char)))
 					}
 				}
 			}

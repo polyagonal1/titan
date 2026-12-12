@@ -7,6 +7,8 @@ pub enum Token {
 	EqualsSign,
 
 	PrintKeyword,
+	
+	DollarSign,
 
 	Newline,
 	Semicolon,

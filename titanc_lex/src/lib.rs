@@ -2,42 +2,73 @@ use std::{
 	collections::VecDeque,
 	io::{self, Read, ErrorKind},
 	path::PathBuf,
+	error,
+	fmt,
 };
-
 use compact_str::CompactString;
 
 use titanc_core_types::{Source, SourceRange, Place};
 
+use parser::LexerState;
+
 mod token;
-pub use token::Token;
+mod parser;
+
+pub use token::{Token, Keyword, Punctuation, Literal};
 
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum LexerError {
 	ReaderError(io::Error),
-	InvalidUtf8(SourceRange),
 	LexingError(LexingError),
+}
+
+impl fmt::Display for LexerError {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_str("Error lexing: ")?;
+		
+		match self {
+			LexerError::ReaderError(io_error) => io_error.fmt(f),
+			LexerError::LexingError(lexing_error) => lexing_error.fmt(f),
+		}
+	}
+}
+
+impl error::Error for LexerError {
+	#[inline]
+	fn source(&self) -> Option<&(dyn error::Error + 'static)> {
+		match self {
+			LexerError::ReaderError(io_error) => Some(io_error),
+			LexerError::LexingError(error) => Some(error),
+		}
+	}
 }
 
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum LexingError {
 	UnexpectedToken(char),
+	UnterminatedStringLiteral,
 }
 
-enum LexerState {
-	NotParsingAnything,
-	ParsingAWord {
-		word: CompactString,
-		finished_parsing: bool
-	},
+impl fmt::Display for LexingError {
+	#[inline]
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		match self {
+			LexingError::UnexpectedToken(c) => write!(f, "Unexpected character: {c}"),
+			LexingError::UnterminatedStringLiteral => write!(f, "Unterminated string literal."),
+		}
+	}
 }
+
+impl error::Error for LexingError {}
 
 pub struct Lexer<R: Read> {
 	src: Source,
 	reader: R,
 	buffer: VecDeque<u8>,
 	tokens: VecDeque<Token>,
+	state: LexerState,
 }
 
 impl<R: Read> Lexer<R> {
@@ -50,136 +81,12 @@ impl<R: Read> Lexer<R> {
 			},
 			reader,
 			buffer: VecDeque::new(),
-			tokens: VecDeque::new()
+			tokens: VecDeque::new(),
+			state: LexerState::InMiddleOfLine,
 		}
 	}
-
-	fn try_parse_token(&mut self, buffer_is_at_end: bool) -> Option<Result<Token, LexingError>> {
-		match self.tokens.pop_front() {
-			Some(token) => return Some(Ok(token)),
-			None => (),
-		};
-
-		let mut state: LexerState = LexerState::NotParsingAnything;
-
-		let mut bytes_parsed = 0;
-
-		let mut spaces_passed = 0;
-
-		for c in self.buffer.iter() {
-			bytes_parsed += 1;
-
-			match state {
-				LexerState::ParsingAWord { ref mut word, ref mut finished_parsing } => match c {
-					b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
-						word.push(*c as char);
-					},
-					b' ' => {
-						*finished_parsing = true;
-						break;
-					}
-					b'=' => {
-						self.tokens.push_back(Token::EqualsSign);
-						*finished_parsing = true;
-
-						break;
-					},
-					b'$' => {
-						self.tokens.push_back(Token::EqualsSign);
-						*finished_parsing = true;
-
-						break;
-					}
-					b';' => {
-						self.tokens.push_back(Token::Semicolon);
-						*finished_parsing = true;
-
-						break;
-					},
-					b'\n' => {
-						self.tokens.push_back(Token::Newline);
-						*finished_parsing = true;
-
-						break;
-					}
-					other => {
-						let other = *other;
-						for _ in 0..spaces_passed {
-							self.buffer.pop_front();
-						}
-						self.buffer.pop_front();
-						return Some(Err(LexingError::UnexpectedToken(other as char)))
-					}
-				},
-				LexerState::NotParsingAnything => match c {
-					b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
-						let mut word = CompactString::new("");
-						word.push(*c as char);
-
-						state = LexerState::ParsingAWord {
-							word,
-							finished_parsing: false,
-						};
-					},
-					b' ' => {
-						spaces_passed += 1;
-					},
-					b'=' => {
-						for _ in 0..spaces_passed {
-							self.buffer.pop_front();
-						}
-						self.buffer.pop_front();
-						return Some(Ok(Token::EqualsSign))
-					},
-					b'$' => {
-						for _ in 0..spaces_passed {
-							self.buffer.pop_front();
-						}
-						self.buffer.pop_front();
-						return Some(Ok(Token::DollarSign))
-					},
-					b';' => {
-						for _ in 0..spaces_passed {
-							self.buffer.pop_front();
-						}
-						self.buffer.pop_front();
-						return Some(Ok(Token::Semicolon))
-					},
-					b'\n' => {
-						for _ in 0..spaces_passed {
-							self.buffer.pop_front();
-						}
-						self.buffer.pop_front();
-						return Some(Ok(Token::Newline))
-					},
-					other => {
-						let other = *other;
-						for _ in 0..spaces_passed {
-							self.buffer.pop_front();
-						}
-						self.buffer.pop_front();
-						return Some(Err(LexingError::UnexpectedToken(other as char)))
-					}
-				}
-			}
-		}
-
-		match state {
-			LexerState::NotParsingAnything => None,
-			LexerState::ParsingAWord { word, finished_parsing } => {
-				match (buffer_is_at_end, finished_parsing) {
-					(false, false) => None,
-					_ => {
-						self.buffer.retain_back(self.buffer.len() - bytes_parsed);
-						Some(Ok(match &*word {
-							"print" => Token::PrintKeyword,
-							_ => Token::Ident(word)
-						}))
-					},
-				}
-			},
-		}
-	}
+	
+	
 }
 
 fn retry_on_intr<T, F: FnMut() -> io::Result<T>>(mut f: F) -> io::Result<T> {
@@ -201,13 +108,13 @@ impl<R: Read> Iterator for Lexer<R> {
 
 		loop {
 			match self.try_parse_token(buffer_at_end) {
-				Some(Ok(token)) => {
+				Ok(Some(token)) => {
 					return Some(Ok(token))
 				},
-				Some(Err(err)) => {
+				Err(err) => {
 					return Some(Err(LexerError::LexingError(err)))
 				}
-				None => {
+				Ok(None) => {
 					if buffer_at_end {
 						return None
 					}

@@ -1,4 +1,4 @@
 [workspace]
 resolver = "3"
-members = ["titanc_lex", "titanc_core_types"]
+members = ["titanc", "titanc_lex", "titanc_core_types"]
 

@@ -1,0 +1,10 @@
+[package]
+name = "titanc"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "titanc"
+
+[dependencies]
+titanc_lex = { version = "0.1.0", path = "../titanc_lex" }

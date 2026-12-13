@@ -1,20 +1,20 @@
 use std::{
-	io::{self, Read, Cursor},
-	path::PathBuf,
 	fs::File,
+	env,
 	error,
 };
 
-use titanc_lex::{Token, Lexer, LexerError};
+use titanc_lex::Lexer;
 
 fn main() -> Result<(), Box<dyn error::Error>> {
-	let bytes = include_bytes!("../../test.titan");
+	let mut args = env::args_os();
+	let _ = args.next();
+	
+	let file_path = args.next().ok_or("Must provide a file path.")?;
+	
+	let file = File::open(&*file_path)?;
 
-	let reader = Cursor::new(bytes);
-
-	let file = File::open("test.titan")?;
-
-	let lexer = Lexer::new(reader, PathBuf::from("in-memory buffer"));
+	let lexer = Lexer::new(file);
 
 	for result in lexer {
 		let token = match result {

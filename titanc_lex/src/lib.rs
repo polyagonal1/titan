@@ -64,7 +64,6 @@ impl fmt::Display for LexingError {
 impl error::Error for LexingError {}
 
 pub struct Lexer<R: Read> {
-	src: Source,
 	reader: R,
 	buffer: VecDeque<u8>,
 	tokens: VecDeque<Token>,
@@ -73,20 +72,14 @@ pub struct Lexer<R: Read> {
 
 impl<R: Read> Lexer<R> {
 	#[inline]
-	pub fn new(reader: R, file_path: PathBuf) -> Self {
+	pub fn new(reader: R) -> Self {
 		Self {
-			src: Source {
-				file: file_path,
-				place: Place::default(),
-			},
 			reader,
 			buffer: VecDeque::new(),
 			tokens: VecDeque::new(),
 			state: LexerState::InMiddleOfLine,
 		}
 	}
-	
-	
 }
 
 fn retry_on_intr<T, F: FnMut() -> io::Result<T>>(mut f: F) -> io::Result<T> {

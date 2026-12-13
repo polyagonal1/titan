@@ -1,4 +1,7 @@
-use std::fmt::{self, Write as _};
+use std::{
+	fmt::{self, Write as _},
+	str::FromStr,
+};
 
 use compact_str::CompactString;
 
@@ -22,6 +25,18 @@ impl Token {
 				Token::Ident(ident),
 				Token::Keyword,
 			)
+	}
+	
+	/// Creates a `Token::Literal(Literal::Integer(int))`, where `int` is an 
+	/// integer parsed from `literal_text`. 
+	/// 
+	/// This function panics when `literal_text` holds any data other than 
+	/// digits.
+	pub(super) fn int_literal(literal_text: &str) -> Self {
+		Token::Literal(Literal::Integer(
+			i32::from_str(&*literal_text)
+				.expect("All characters should have been checked if they are a digit before parsing.")
+		))
 	}
 }
 

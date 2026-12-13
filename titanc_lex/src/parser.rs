@@ -23,6 +23,11 @@ impl<R: Read> Lexer<R> {
 		self.state = LexerState::ParsingIdent { ident };
 	}
 
+	#[inline]
+	fn replace_state(&mut self, new_state: LexerState) -> LexerState {
+		core::mem::replace(&mut self.state, new_state)
+	}
+
 	pub(super) fn try_parse_token(&mut self, buffer_is_at_end: bool) -> Result<Option<Token>, LexingError> {
 
 		// This match statement can only be outside the loop when all calls to
@@ -36,7 +41,7 @@ impl<R: Read> Lexer<R> {
 		loop {
 			let c = match self.buffer.pop_front() {
 				Some(c) => c,
-				None => break Ok(None),
+				None => break,
 			};
 
 			match &mut self.state {
@@ -170,7 +175,7 @@ impl<R: Read> Lexer<R> {
 
 					c if let Some(punct) = Punctuation::try_from_u8(c) => {
 
-						let prev_state = core::mem::replace(&mut self.state, LexerState::InMiddleOfLine);
+						let prev_state = self.replace_state(LexerState::InMiddleOfLine);
 						let ident = match prev_state {
 							LexerState::ParsingIdent { ident } => ident,
 							_ => unreachable!(),
@@ -184,8 +189,7 @@ impl<R: Read> Lexer<R> {
 					b'"' => {
 						let literal_text = CompactString::const_new("");
 
-						let prev_state = core::mem::replace(
-							&mut self.state,
+						let prev_state = self.replace_state(
 							LexerState::ParsingStringLiteral { literal_text }
 						);
 
@@ -195,15 +199,14 @@ impl<R: Read> Lexer<R> {
 					},
 
 					b' ' | b'\t' => {
-						let prev_state = core::mem::replace(&mut self.state, LexerState::InMiddleOfLine);
+						let prev_state = self.replace_state(LexerState::InMiddleOfLine);
 						let LexerState::ParsingIdent { ident } = prev_state else { unreachable!() };
 
 						return Ok(Some(Token::from_word(ident)))
 					},
 
 					b'\n' => {
-						let prev_state = core::mem::replace(
-							&mut self.state,
+						let prev_state = self.replace_state(
 							LexerState::AtStartOfLine {
 								indentation_in_tabs: 0,
 								extra_spaces_after_indent: 0,
@@ -219,8 +222,7 @@ impl<R: Read> Lexer<R> {
 				},
 				LexerState::ParsingStringLiteral { literal_text } => match c {
 					b'"' => {
-						let prev_state = core::mem::replace(
-							&mut self.state,
+						let prev_state = self.replace_state(
 							LexerState::InMiddleOfLine
 						);
 
@@ -239,8 +241,7 @@ impl<R: Read> Lexer<R> {
 					c if let Some(punct) = Punctuation::try_from_u8(c) => {
 						self.tokens.push_back(Token::Punctuation(punct));
 
-						let prev_state = core::mem::replace(
-							&mut self.state,
+						let prev_state = self.replace_state(
 							LexerState::InMiddleOfLine,
 						);
 						let LexerState::ParsingNumberLiteral { literal_text } = prev_state else { unreachable!() };
@@ -261,8 +262,7 @@ impl<R: Read> Lexer<R> {
 					)),
 
 					b'\n' => {
-						let prev_state = core::mem::replace(
-							&mut self.state,
+						let prev_state = self.replace_state(
 							LexerState::AtStartOfLine {
 								indentation_in_tabs: 0,
 								extra_spaces_after_indent: 0,
@@ -270,17 +270,38 @@ impl<R: Read> Lexer<R> {
 						);
 						let LexerState::ParsingNumberLiteral { literal_text } = prev_state else { unreachable!() };
 
-						return Ok(Some(
-							Token::Literal(Literal::Integer(
-								i32::from_str(&*literal_text)
-									.expect("All characters have been checked if they are a digit before parsing.")
-							))
-						))
+						return Ok(Some(Token::int_literal(&*literal_text)))
 					}
 
 					other => return Err(LexingError::UnexpectedToken(other as char)),
 				}
 			}
+		}
+		if buffer_is_at_end {
+			let state = self.replace_state(LexerState::InMiddleOfLine);
+			match state {
+				LexerState::AtStartOfLine {
+					indentation_in_tabs,
+					extra_spaces_after_indent
+				} => Ok(Some(Token::Newline {
+					indent_after_newline_tabs: indentation_in_tabs,
+					indent_after_newline_extra_spaces: extra_spaces_after_indent,
+				})),
+
+				LexerState::ParsingNumberLiteral {
+					literal_text
+				} => Ok(Some(Token::int_literal(&*literal_text))),
+
+				LexerState::ParsingStringLiteral {
+					literal_text: _
+				} => Err(LexingError::UnterminatedStringLiteral),
+
+				LexerState::ParsingIdent { ident } => Ok(Some(Token::Ident(ident))),
+
+				_ => Ok(None)
+			}
+		} else {
+			Ok(None)
 		}
 	}
 }

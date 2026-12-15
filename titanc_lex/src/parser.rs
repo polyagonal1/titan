@@ -1,7 +1,7 @@
 use core::str::FromStr;
 use std::io::Read;
 
-use compact_str::CompactString;
+use titanc_core_types::CompactString;
 
 use super::{Lexer, LexingError, Literal, Punctuation, Token};
 

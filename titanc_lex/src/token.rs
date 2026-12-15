@@ -3,7 +3,7 @@ use std::{
     str::FromStr,
 };
 
-use compact_str::CompactString;
+use titanc_core_types::CompactString;
 
 #[derive(Clone, Debug)]
 pub enum Token {

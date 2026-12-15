@@ -7,4 +7,3 @@ edition = "2024"
 
 [dependencies]
 titanc_core_types = { version = "0.1.0", path = "../titanc_core_types" }
-compact_str = "0.10"

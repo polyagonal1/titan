@@ -1,30 +1,26 @@
-use std::{
-	fs::File,
-	env,
-	error,
-};
+use std::{env, error, fs::File};
 
 use titanc_lex::Lexer;
 
 fn main() -> Result<(), Box<dyn error::Error>> {
-	let mut args = env::args_os();
-	let _ = args.next();
-	
-	let file_path = args.next().ok_or("Must provide a file path.")?;
-	
-	let file = File::open(&*file_path)?;
+    let mut args = env::args_os();
+    let _ = args.next();
 
-	let lexer = Lexer::new(file);
+    let file_path = args.next().ok_or("Must provide a file path.")?;
 
-	for result in lexer {
-		let token = match result {
-			Ok(t) => t,
-			Err(error) => return Err(Box::new(error))
-		};
+    let file = File::open(&*file_path)?;
 
-		print!("|{token}");
-	}
-	println!();
+    let lexer = Lexer::new(file);
 
-	Ok(())
+    for result in lexer {
+        let token = match result {
+            Ok(t) => t,
+            Err(error) => return Err(Box::new(error)),
+        };
+
+        print!("|{token}");
+    }
+    println!();
+
+    Ok(())
 }

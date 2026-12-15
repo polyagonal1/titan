@@ -5,3 +5,17 @@ edition = "2024"
 
 [[bin]]
 name = "cassini"
+
+[dependencies]
+# This section is where you add dependencies for the package
+# For example:
+# 
+# clap = "4.6"
+# 
+# If you want to configure the dependency more – enable extra features, etc – you can use inline table syntax:
+# 
+# clap = { version = "4.6", features = ["derive"] }
+# 
+# Documentation: https://doc.rust-lang.org/cargo/guide/dependencies.html
+
+

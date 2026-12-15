@@ -5,3 +5,5 @@ edition = "2024"
 
 [[bin]]
 name = "cassini"
+
+# Hey should I add the dependancies for Cassini here?

@@ -1,0 +1,27 @@
+{
+    "repository": "OWNER/REPOSITORY",
+    "software": [
+        {
+            "id": "titan",
+            "name": "Titan",
+            "description": "Titan software",
+            "tag_prefix": "titan-v",
+            "asset_patterns": {
+                "x86_64": "windows-x64",
+                "aarch64": "windows-arm64"
+            },
+            "bin_path": "."
+        },
+        {
+            "id": "titanium",
+            "name": "Titanium",
+            "description": "Titanium software",
+            "tag_prefix": "titanium-v",
+            "asset_patterns": {
+                "x86_64": "windows-x64",
+                "aarch64": "windows-arm64"
+            },
+            "bin_path": "."
+        }
+    ]
+}

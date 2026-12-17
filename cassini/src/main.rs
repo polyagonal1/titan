@@ -15,7 +15,7 @@ use std::{
 use winreg::{enums::*, RegKey};
 use zip::ZipArchive;
 
-const PRODUCTS: &[(&str, &str)] = &[("titan", "Titan"), ("titanium", "Titanium")];
+const PRODUCTS: &[(&str, &str)] = &[("titan", "polyagonal1/titan"), ("titanium", "polyagonal/titanium")];
 
 type RepositoryStore = HashMap<String, String>;
 type VersionCache = HashMap<String, Vec<AvailableVersion>>;

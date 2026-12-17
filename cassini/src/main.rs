@@ -1,6 +1,6 @@
 //Info at EOF
 use anyhow::{bail, Context, Result};
-use dialoguer::{Confirm, Select};
+use dialoguer::{Confirm, Input, Select};
 use reqwest::blocking::Client;
 use semver::Version;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -15,24 +15,15 @@ use std::{
 use winreg::{enums::*, RegKey};
 use zip::ZipArchive;
 
-// ============================================================
-// DATA STRUCTURES
-// ============================================================
+const PRODUCTS: &[(&str, &str)] = &[("titan", "Titan"), ("titanium", "Titanium")];
 
-#[derive(Deserialize)]
-struct Config {
-    repository: String,
-    software: Vec<Software>,
-}
+type RepositoryStore = HashMap<String, String>;
+type VersionCache = HashMap<String, Vec<AvailableVersion>>;
 
-#[derive(Clone, Deserialize)]
 struct Software {
-    id: String,
-    name: String,
-    description: String,
-    tag_prefix: String,
-    asset_patterns: HashMap<String, String>,
-    bin_path: String,
+    id: &'static str,
+    name: &'static str,
+    repository: String,
 }
 
 #[derive(Deserialize)]
@@ -57,8 +48,6 @@ struct AvailableVersion {
     download_url: String,
 }
 
-type VersionCache = HashMap<String, Vec<AvailableVersion>>;
-
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct InstallationDatabase {
     installations: Vec<InstalledSoftware>,
@@ -72,38 +61,15 @@ struct InstalledSoftware {
     bin_path: String,
 }
 
-// ============================================================
-// PATHS AND JSON STORAGE
-// ============================================================
+// -----------------------------------------------------------------------------
+// LOCAL FILES
+// -----------------------------------------------------------------------------
 
 fn data_dir() -> Result<PathBuf> {
-    let path = PathBuf::from(
-        env::var("LOCALAPPDATA").context("LOCALAPPDATA not found")?
-    )
-    .join("Cassini");
-
+    let path = PathBuf::from(env::var("LOCALAPPDATA").context("LOCALAPPDATA not found")?)
+        .join("Cassini");
     fs::create_dir_all(&path)?;
     Ok(path)
-}
-
-fn config_path() -> Result<PathBuf> {
-    let executable = env::current_exe()?;
-    let path = executable
-        .parent()
-        .context("Executable directory not found")?
-        .join("cassini.json");
-
-    if path.exists() {
-        return Ok(path);
-    }
-
-    let path = env::current_dir()?.join("cassini.json");
-
-    if path.exists() {
-        return Ok(path);
-    }
-
-    bail!("Could not find cassini.json")
 }
 
 fn install_path(id: &str) -> Result<PathBuf> {
@@ -113,29 +79,26 @@ fn install_path(id: &str) -> Result<PathBuf> {
         .join(id))
 }
 
+fn json_path(name: &str) -> Result<PathBuf> {
+    Ok(data_dir()?.join(name))
+}
+
 fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
     let contents = fs::read_to_string(path)
         .with_context(|| format!("Could not read {}", path.display()))?;
-
     Ok(serde_json::from_str(&contents)?)
 }
 
-// Write JSON using a temporary file and backup.
-// The original is restored if replacement fails.
 fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    let contents = serde_json::to_vec_pretty(value)?;
     let temporary = path.with_extension("tmp");
     let backup = path.with_extension("bak");
-
-    fs::write(&temporary, contents)?;
-
-    if backup.exists() {
-        fs::remove_file(&backup)?;
-    }
+    fs::write(&temporary, serde_json::to_vec_pretty(value)?)?;
 
     let had_original = path.exists();
-
     if had_original {
+        if backup.exists() {
+            fs::remove_file(&backup)?;
+        }
         fs::rename(path, &backup)?;
     }
 
@@ -143,62 +106,148 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
         if had_original {
             let _ = fs::rename(&backup, path);
         }
-
         return Err(error.into());
     }
 
     if backup.exists() {
-        fs::remove_file(backup)?;
+        let _ = fs::remove_file(backup);
     }
-
     Ok(())
 }
 
-fn load_config() -> Result<Config> {
-    let config: Config = read_json(&config_path()?)?;
-
-    if config.repository.split('/').count() != 2
-        || config.repository.contains(' ')
-    {
-        bail!("Repository must use OWNER/REPOSITORY format");
+fn load_repositories() -> Result<RepositoryStore> {
+    let path = json_path("repositories.json")?;
+    if !path.exists() {
+        return Ok(HashMap::new());
     }
 
-    Ok(config)
+    // Also accepts the repository-object format used by the previous build.
+    let value: serde_json::Value = read_json(&path)?;
+    let mut repositories = HashMap::new();
+    if let Some(entries) = value.as_object() {
+        for (id, entry) in entries {
+            let name = entry
+                .as_str()
+                .or_else(|| entry.get("full_name").and_then(serde_json::Value::as_str));
+            if let Some(name) = name {
+                repositories.insert(id.clone(), normalise_repository(name)?);
+            }
+        }
+    }
+    Ok(repositories)
 }
 
-fn database_path() -> Result<PathBuf> {
-    Ok(data_dir()?.join("installations.json"))
-}
-
-fn cache_path() -> Result<PathBuf> {
-    Ok(data_dir()?.join("versions.json"))
+fn save_repositories(repositories: &RepositoryStore) -> Result<()> {
+    write_json(&json_path("repositories.json")?, repositories)
 }
 
 fn load_database() -> Result<InstallationDatabase> {
-    let path = database_path()?;
-
-    if !path.exists() {
-        return Ok(InstallationDatabase::default());
+    let path = json_path("installations.json")?;
+    if path.exists() {
+        read_json(&path)
+    } else {
+        Ok(InstallationDatabase::default())
     }
-
-    read_json(&path)
 }
 
 fn save_database(database: &InstallationDatabase) -> Result<()> {
-    write_json(&database_path()?, database)
+    write_json(&json_path("installations.json")?, database)
 }
 
 fn load_cache() -> Result<VersionCache> {
-    read_json(&cache_path()?)
+    read_json(&json_path("versions.json")?)
 }
 
 fn save_cache(cache: &VersionCache) -> Result<()> {
-    write_json(&cache_path()?, cache)
+    write_json(&json_path("versions.json")?, cache)
 }
 
-// ============================================================
-// HTTP AND GITHUB
-// ============================================================
+// -----------------------------------------------------------------------------
+// REPOSITORY SETUP
+// -----------------------------------------------------------------------------
+
+fn normalise_repository(value: &str) -> Result<String> {
+    let value = value.trim().trim_end_matches('/');
+    let value = value
+        .strip_prefix("https://github.com/")
+        .or_else(|| value.strip_prefix("http://github.com/"))
+        .unwrap_or(value);
+    let value = value.strip_suffix(".git").unwrap_or(value);
+    let mut parts = value.split('/');
+    let owner = parts.next().unwrap_or_default();
+    let repository = parts.next().unwrap_or_default();
+    if owner.is_empty()
+        || repository.is_empty()
+        || parts.next().is_some()
+        || value.chars().any(char::is_whitespace)
+    {
+        bail!("Enter a GitHub repository as OWNER/REPOSITORY or a GitHub URL");
+    }
+
+    Ok(value.to_string())
+}
+
+fn prompt_repository(name: &str) -> Result<String> {
+    let input = Input::<String>::new()
+        .with_prompt(format!("GitHub repository for {} (OWNER/REPOSITORY)", name))
+        .interact_text()?;
+    normalise_repository(&input)
+}
+
+fn configure_repositories(repositories: &mut RepositoryStore) -> Result<()> {
+    for &(id, name) in PRODUCTS {
+        if !repositories.contains_key(id) {
+            println!("\nCassini needs the GitHub repository for {}.", name);
+            let repository = prompt_repository(name)?;
+            repositories.insert(id.to_string(), repository);
+            save_repositories(repositories)?;
+        }
+    }
+    Ok(())
+}
+
+fn change_repository(repositories: &mut RepositoryStore) -> Result<()> {
+    let choices: Vec<String> = PRODUCTS
+        .iter()
+        .map(|(id, name)| {
+            format!(
+                "{} ({})",
+                name,
+                repositories.get(*id).map(String::as_str).unwrap_or("Not set")
+            )
+        })
+        .collect();
+    let selected = Select::new()
+        .with_prompt("Which product's repository should be changed?")
+        .items(&choices)
+        .default(0)
+        .interact()?;
+
+    let (id, name) = PRODUCTS[selected];
+    let repository = prompt_repository(name)?;
+    repositories.insert(id.to_string(), repository);
+    save_repositories(repositories)
+}
+
+fn build_software(repositories: &RepositoryStore) -> Result<Vec<Software>> {
+    PRODUCTS
+        .iter()
+        .map(|&(id, name)| {
+            Ok(Software {
+                id,
+                name,
+                repository: repositories
+                    .get(id)
+                    .with_context(|| format!("No repository configured for {}", name))?
+                    .clone(),
+            })
+        })
+        .collect()
+}
+
+// -----------------------------------------------------------------------------
+// GITHUB RELEASES
+// -----------------------------------------------------------------------------
 
 fn create_client() -> Result<Client> {
     Ok(Client::builder()
@@ -209,86 +258,123 @@ fn create_client() -> Result<Client> {
 
 fn get_releases(client: &Client, repository: &str) -> Result<Vec<GithubRelease>> {
     let mut releases = Vec::new();
-
     for page in 1.. {
-        let url = format!(
-            "https://api.github.com/repos/{}/releases?per_page=100&page={}",
-            repository, page
-        );
-
         let mut batch: Vec<GithubRelease> = client
-            .get(url)
+            .get(format!(
+                "https://api.github.com/repos/{}/releases?per_page=100&page={}",
+                repository, page
+            ))
             .send()?
             .error_for_status()?
             .json()?;
-
         let count = batch.len();
         releases.append(&mut batch);
-
         if count < 100 {
             break;
         }
     }
-
     Ok(releases)
+}
+
+fn parse_version(tag: &str) -> Option<Version> {
+    for (index, character) in tag.char_indices() {
+        if character.is_ascii_digit()
+            || (character == 'v'
+                && tag.as_bytes().get(index + 1).is_some_and(u8::is_ascii_digit))
+        {
+            let start = if character == 'v' { index + 1 } else { index };
+            if let Ok(version) = Version::parse(&tag[start..]) {
+                if version.pre.is_empty() {
+                    return Some(version);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_product_tag(tag: &str, id: &str) -> bool {
+    tag.get(..id.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(id))
+        && tag
+            .get(id.len()..)
+            .and_then(|rest| rest.chars().next())
+            .is_some_and(|character| !character.is_ascii_alphanumeric())
+}
+
+fn contains(value: &str, part: &str) -> bool {
+    value
+        .as_bytes()
+        .windows(part.len())
+        .any(|window| window.eq_ignore_ascii_case(part.as_bytes()))
+}
+
+fn choose_asset(assets: &[GithubAsset], architecture: &str) -> Option<&GithubAsset> {
+    let markers: &[&str] = match architecture {
+        "x86_64" => &["x86_64", "x86-64", "amd64", "x64", "win64"],
+        "aarch64" => &["aarch64", "arm64", "arm-64"],
+        _ => return None,
+    };
+    let candidates: Vec<&GithubAsset> = assets
+        .iter()
+        .filter(|asset| {
+            asset.name.len() >= 4
+                && asset.name.as_bytes()[asset.name.len() - 4..].eq_ignore_ascii_case(b".zip")
+                && !["linux", "darwin", "macos", "osx", "freebsd"]
+                    .iter()
+                    .any(|platform| contains(&asset.name, platform))
+                && markers.iter().any(|marker| contains(&asset.name, marker))
+        })
+        .collect();
+
+    if candidates.len() == 1 {
+        return candidates.first().copied();
+    }
+
+    let windows: Vec<&GithubAsset> = candidates
+        .iter()
+        .copied()
+        .filter(|asset| {
+            ["windows", "win32", "win64", "win-"]
+                .iter()
+                .any(|marker| contains(&asset.name, marker))
+        })
+        .collect();
+    (windows.len() == 1).then(|| windows[0])
+}
+
+fn cache_key(software: &Software) -> String {
+    format!("{}@{}", software.id, software.repository.to_ascii_lowercase())
 }
 
 fn discover_versions(
     client: &Client,
-    repository: &str,
     software: &Software,
+    shared_repository: bool,
 ) -> Result<Vec<AvailableVersion>> {
-    println!("Checking GitHub releases for {}...", software.name);
-
+    println!("Checking {} releases ({})...", software.name, software.repository);
     let architecture = env::consts::ARCH;
-
-    let pattern = software
-        .asset_patterns
-        .get(architecture)
-        .with_context(|| format!("Unsupported architecture: {}", architecture))?;
+    if !matches!(architecture, "x86_64" | "aarch64") {
+        bail!("Unsupported Windows architecture: {}", architecture);
+    }
 
     let mut versions = Vec::new();
-
-    for release in get_releases(client, repository)? {
+    for release in get_releases(client, &software.repository)? {
         if release.draft || release.prerelease {
             continue;
         }
-
-        let Some(version_text) = release.tag_name.strip_prefix(&software.tag_prefix)
-        else {
-            continue;
-        };
-
-        let Ok(version) = Version::parse(version_text) else {
-            continue;
-        };
-
-        // Compare ASCII asset names without allocating a lowercase copy.
-        let pattern_bytes = pattern.as_bytes();
-        let mut matching = release.assets.iter().filter(|asset| {
-            let name = asset.name.as_bytes();
-
-            !pattern_bytes.is_empty()
-                && name.len() >= 4
-                && name[name.len() - 4..].eq_ignore_ascii_case(b".zip")
-                && name
-                    .windows(pattern_bytes.len())
-                    .any(|part| part.eq_ignore_ascii_case(pattern_bytes))
-        });
-
-        let Some(asset) = matching.next() else {
-            continue;
-        };
-
-        // Reject ambiguous releases with multiple matching archives.
-        if matching.next().is_some() {
+        if shared_repository && !is_product_tag(&release.tag_name, software.id) {
             continue;
         }
+        let Some(version) = parse_version(&release.tag_name) else {
+            continue;
+        };
+        let Some(asset) = choose_asset(&release.assets, architecture) else {
+            continue;
+        };
 
         let display_name = release
             .name
-            .filter(|name| !name.is_empty() && name != &release.tag_name);
-
+            .filter(|name| !name.trim().is_empty() && name != &release.tag_name);
         versions.push(AvailableVersion {
             version,
             display_name,
@@ -297,209 +383,209 @@ fn discover_versions(
     }
 
     versions.sort_by(|a, b| b.version.cmp(&a.version));
-
     if versions.is_empty() {
-        bail!("No compatible stable releases found for {}", software.name);
+        bail!(
+            "No compatible stable Windows ZIP releases found for {}. Check its release tags and asset filenames.",
+            software.name
+        );
     }
-
     Ok(versions)
 }
 
-fn refresh_cache(config: &Config, client: &Client) -> Result<VersionCache> {
+fn refresh_cache(software_list: &[Software], client: &Client) -> Result<VersionCache> {
     println!("\nRefreshing GitHub versions...");
-
     let mut cache = VersionCache::new();
-
-    for software in &config.software {
-        println!("\nChecking {}...", software.name);
-
-        let versions = discover_versions(
-            client,
-            &config.repository,
-            software,
-        )?;
-
-        println!("Found {} versions.", versions.len());
-        cache.insert(software.id.clone(), versions);
+    for software in software_list {
+        let shared = software_list.iter().any(|other| {
+            other.id != software.id
+                && other.repository.eq_ignore_ascii_case(&software.repository)
+        });
+        let versions = discover_versions(client, software, shared)?;
+        println!("Found {} versions for {}.", versions.len(), software.name);
+        cache.insert(cache_key(software), versions);
     }
-
-    // Only replace the cache after every product has been retrieved.
     save_cache(&cache)?;
-
-    println!("\nVersion cache updated.");
+    println!("Version cache updated.");
     Ok(cache)
 }
 
-fn initialize_cache(config: &Config, client: &Client) -> Result<VersionCache> {
-    let path = cache_path()?;
-
+fn initialize_cache(software_list: &[Software], client: &Client) -> Result<VersionCache> {
+    let path = json_path("versions.json")?;
     if path.exists() {
-        println!("Loading cached versions...");
-
-        let cache: VersionCache = load_cache()?;
-
-        for software in &config.software {
-            if !cache.contains_key(&software.id) {
-                bail!(
-                    "No cached versions for {}. Use manual refresh.",
-                    software.name
-                );
-            }
+        let cache = load_cache()?;
+        if software_list.iter().all(|item| cache.contains_key(&cache_key(item))) {
+            println!("Loaded cached versions.");
+            return Ok(cache);
         }
-
-        return Ok(cache);
+        println!("Repository selections changed; updating the version cache.");
+    } else {
+        println!("First run; retrieving GitHub releases.");
     }
-
-    println!("First run detected. Retrieving versions...");
-    refresh_cache(config, client)
+    refresh_cache(software_list, client)
 }
 
-// ============================================================
-// VERSION SELECTION AND DOWNLOADING
-// ============================================================
+// -----------------------------------------------------------------------------
+// VERSION SELECTION AND DOWNLOAD
+// -----------------------------------------------------------------------------
 
-fn select_version(
-    versions: &[AvailableVersion],
-    installed: Option<&Version>,
-) -> Result<usize> {
+fn select_version(versions: &[AvailableVersion], installed: Option<&Version>) -> Result<usize> {
     let choices: Vec<String> = versions
         .iter()
         .enumerate()
-        .map(|(index, version)| {
-            let mut label = format!("v{}", version.version);
-
+        .map(|(index, item)| {
+            let mut label = format!("v{}", item.version);
             if index == 0 {
                 label.push_str(" [Recommended - Latest]");
             }
-
-            if installed == Some(&version.version) {
+            if installed == Some(&item.version) {
                 label.push_str(" [Installed]");
             }
-
-            if let Some(name) = version.display_name.as_deref() {
+            if let Some(name) = item.display_name.as_deref() {
                 if !name.is_empty() {
                     label.push_str(" - ");
                     label.push_str(name);
                 }
             }
-
             label
         })
         .collect();
-
-    let selected = Select::new()
+    Ok(Select::new()
         .with_prompt("Choose a version")
         .items(&choices)
         .default(0)
-        .interact()?;
-
-    Ok(selected)
+        .interact()?)
 }
 
 fn download(client: &Client, url: &str) -> Result<Vec<u8>> {
     println!("\nDownloading release...");
-
-    let bytes = client
-        .get(url)
-        .send()?
-        .error_for_status()?
-        .bytes()?;
-
+    let bytes = client.get(url).send()?.error_for_status()?.bytes()?;
     println!("Download complete.");
     Ok(bytes.to_vec())
 }
 
-// ============================================================
-// SAFE ZIP EXTRACTION
-// ============================================================
+// -----------------------------------------------------------------------------
+// ZIP HANDLING
+// -----------------------------------------------------------------------------
+
+fn find_binary_directory(data: &[u8], product_name: &str) -> Result<PathBuf> {
+    let mut archive = ZipArchive::new(Cursor::new(data))?;
+    let mut executables: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
+
+    for index in 0..archive.len() {
+        let entry = archive.by_index(index)?;
+        let Some(path) = entry.enclosed_name() else { continue };
+        let is_exe = path
+            .extension()
+            .map(|extension| extension.to_string_lossy().eq_ignore_ascii_case("exe"))
+            .unwrap_or(false);
+        if entry.is_dir() || !is_exe {
+            continue;
+        }
+
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        let stem_bytes = stem.as_bytes();
+        let product_bytes = product_name.as_bytes();
+        let matches_name = stem.eq_ignore_ascii_case(product_name)
+            || (stem_bytes.len() > product_bytes.len()
+                && stem_bytes[..product_bytes.len()].eq_ignore_ascii_case(product_bytes)
+                && matches!(stem_bytes[product_bytes.len()], b'-' | b'_'));
+        executables.push((
+            path.to_path_buf(),
+            path.parent().unwrap_or(Path::new("")).to_path_buf(),
+            matches_name,
+        ));
+    }
+
+    if executables.is_empty() {
+        bail!("The ZIP contains no .exe files; Cassini cannot add its executable directory to PATH.");
+    }
+
+    let mut directories: Vec<PathBuf> = executables
+        .iter()
+        .filter(|(_, _, named)| *named)
+        .map(|(_, directory, _)| directory.clone())
+        .collect();
+    directories.sort();
+    directories.dedup();
+    if directories.len() == 1 {
+        return Ok(directories.remove(0));
+    }
+
+    let mut directories: Vec<PathBuf> = executables
+        .iter()
+        .map(|(_, directory, _)| directory.clone())
+        .collect();
+    directories.sort();
+    directories.dedup();
+    if directories.len() == 1 {
+        return Ok(directories.remove(0));
+    }
+
+    let choices: Vec<String> = directories.iter().map(|path| path.display().to_string()).collect();
+    let selected = Select::new()
+        .with_prompt("Choose the directory containing the main executable")
+        .items(&choices)
+        .default(0)
+        .interact()?;
+    Ok(directories.swap_remove(selected))
+}
 
 fn extract_zip(data: &[u8], destination: &Path) -> Result<()> {
     let mut archive = ZipArchive::new(Cursor::new(data))?;
-
     fs::create_dir_all(destination)?;
-
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index)?;
-
-        // Skip symbolic links.
         if entry.unix_mode().unwrap_or(0) & 0o170000 == 0o120000 {
             continue;
         }
-
-        // Reject paths that escape the destination.
-        let Some(relative) = entry.enclosed_name() else {
-            continue;
-        };
-
+        let Some(relative) = entry.enclosed_name() else { continue };
         let output = destination.join(relative);
-
         if entry.is_dir() {
             fs::create_dir_all(output)?;
-            continue;
+        } else {
+            if let Some(parent) = output.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            io::copy(&mut entry, &mut File::create(output)?)?;
         }
-
-        if let Some(parent) = output.parent() {
-            fs::create_dir_all(parent)?;
-        }
-
-        let mut file = File::create(output)?;
-        io::copy(&mut entry, &mut file)?;
     }
-
     Ok(())
 }
 
-// ============================================================
-// WINDOWS USER PATH MANAGEMENT
-// ============================================================
+// -----------------------------------------------------------------------------
+// WINDOWS USER PATH
+// -----------------------------------------------------------------------------
 
 fn modify_user_path(directory: &Path, add: bool) -> Result<bool> {
     let environment = RegKey::predef(HKEY_CURRENT_USER)
         .create_subkey("Environment")?
         .0;
-
-    let target = directory.to_string_lossy().to_string();
-
-    let current: String = environment
-        .get_value("Path")
-        .unwrap_or_default();
-
+    let target = directory.to_string_lossy().into_owned();
+    let current: String = environment.get_value("Path").unwrap_or_default();
+    let normalise = |value: &str| value.trim().trim_end_matches('\\').to_ascii_lowercase();
+    let target_key = normalise(&target);
     let mut entries: Vec<String> = current
         .split(';')
         .filter(|entry| !entry.trim().is_empty())
         .map(str::to_string)
         .collect();
-
-    let normalise = |value: &str| {
-        value.trim().trim_end_matches('\\').to_lowercase()
-    };
-
-    let exists = entries
-        .iter()
-        .any(|entry| normalise(entry) == normalise(&target));
+    let exists = entries.iter().any(|entry| normalise(entry) == target_key);
 
     if add && !exists {
         entries.push(target.clone());
     } else if !add && exists {
-        entries.retain(|entry| normalise(entry) != normalise(&target));
+        entries.retain(|entry| normalise(entry) != target_key);
     } else {
         return Ok(false);
     }
-
     environment.set_value("Path", &entries.join(";"))?;
-
-    println!(
-        "{} PATH: {}",
-        if add { "Added to" } else { "Removed from" },
-        target
-    );
-
+    println!("{} PATH: {}", if add { "Added to" } else { "Removed from" }, target);
     Ok(true)
 }
 
-// ============================================================
-// INSTALLATION
-// ============================================================
+// -----------------------------------------------------------------------------
+// INSTALL / UNINSTALL
+// -----------------------------------------------------------------------------
 
 fn install_software(
     software: &Software,
@@ -508,86 +594,55 @@ fn install_software(
     client: &Client,
 ) -> Result<()> {
     let versions = cache
-        .get(&software.id)
-        .with_context(|| format!("No cached versions for {}", software.name))?;
-
+        .get(&cache_key(software))
+        .with_context(|| format!("No cached releases for {}. Refresh versions first.", software.name))?;
     let installed = database.installations
         .iter()
         .find(|item| item.id == software.id)
         .map(|item| &item.version);
+    let selected = &versions[select_version(versions, installed)?];
 
-    let selected_index = select_version(versions, installed)?;
-    let selected = &versions[selected_index];
-
-    println!(
-        "\nInstalling {} v{}...",
-        software.name, selected.version
-    );
-
+    println!("\nInstalling {} v{}...", software.name, selected.version);
     let archive = download(client, &selected.download_url)?;
-    let destination = install_path(&software.id)?;
-
-    let parent = destination.parent()
-        .context("Invalid installation directory")?;
-
+    let binary_relative = find_binary_directory(&archive, software.name)?;
+    let destination = install_path(software.id)?;
+    let parent = destination.parent().context("Invalid installation directory")?;
     fs::create_dir_all(parent)?;
-
     let staging = parent.join(format!("{}.staging", software.id));
     let backup = parent.join(format!("{}.backup", software.id));
-
-    if staging.exists() {
-        fs::remove_dir_all(&staging)?;
-    }
-
-    if backup.exists() {
-        fs::remove_dir_all(&backup)?;
-    }
+    if staging.exists() { fs::remove_dir_all(&staging)?; }
+    if backup.exists() { fs::remove_dir_all(&backup)?; }
 
     println!("Extracting files...");
     extract_zip(&archive, &staging)?;
-
-    let staging_bin = staging.join(&software.bin_path);
-
-    if !staging_bin.is_dir() {
+    if !staging.join(&binary_relative).is_dir() {
         fs::remove_dir_all(&staging)?;
-        bail!("Binary directory not found: {}", software.bin_path);
+        bail!("The detected executable directory was not extracted correctly.");
     }
 
-    let had_old_installation = destination.exists();
-
-    if had_old_installation {
+    let had_installation = destination.exists();
+    if had_installation {
         fs::rename(&destination, &backup)?;
     }
-
     if let Err(error) = fs::rename(&staging, &destination) {
-        if had_old_installation {
-            let _ = fs::rename(&backup, &destination);
-        }
+        if had_installation { let _ = fs::rename(&backup, &destination); }
         return Err(error.into());
     }
 
-    let final_bin = destination.join(&software.bin_path);
-
-    // Add PATH before committing the database.
-    let path_was_added = match modify_user_path(&final_bin, true) {
+    let final_bin = destination.join(&binary_relative);
+    let path_added = match modify_user_path(&final_bin, true) {
         Ok(changed) => changed,
         Err(error) => {
             let _ = fs::remove_dir_all(&destination);
-
-            if had_old_installation {
-                let _ = fs::rename(&backup, &destination);
-            }
-
+            if had_installation { let _ = fs::rename(&backup, &destination); }
             return Err(error);
         }
     };
 
     let old_database = database.clone();
-
     database.installations.retain(|item| item.id != software.id);
-
     database.installations.push(InstalledSoftware {
-        id: software.id.clone(),
+        id: software.id.to_string(),
         version: selected.version.clone(),
         install_path: destination.to_string_lossy().into_owned(),
         bin_path: final_bin.to_string_lossy().into_owned(),
@@ -595,44 +650,20 @@ fn install_software(
 
     if let Err(error) = save_database(database) {
         *database = old_database;
-
-        if path_was_added {
-            let _ = modify_user_path(&final_bin, false);
-        }
-
+        if path_added { let _ = modify_user_path(&final_bin, false); }
         let _ = fs::remove_dir_all(&destination);
-
-        if had_old_installation {
-            let _ = fs::rename(&backup, &destination);
-        }
-
+        if had_installation { let _ = fs::rename(&backup, &destination); }
         return Err(error);
     }
+    if backup.exists() { let _ = fs::remove_dir_all(backup); }
 
-    // Installation and database update have succeeded.
-    if backup.exists() {
-        fs::remove_dir_all(backup)?;
-    }
-
-    println!(
-        "\nSuccessfully installed {} v{}!",
-        software.name, selected.version
-    );
-
+    println!("\nSuccessfully installed {} v{}!", software.name, selected.version);
     println!("Installation directory: {}", destination.display());
     println!("Restart your terminal to use the updated PATH.");
-
     Ok(())
 }
 
-// ============================================================
-// UNINSTALLATION
-// ============================================================
-
-fn uninstall_software(
-    software: &Software,
-    database: &mut InstallationDatabase,
-) -> Result<()> {
+fn uninstall_software(software: &Software, database: &mut InstallationDatabase) -> Result<()> {
     let Some(installed) = database.installations
         .iter()
         .find(|item| item.id == software.id)
@@ -641,7 +672,6 @@ fn uninstall_software(
         println!("{} is not installed.", software.name);
         return Ok(());
     };
-
     if !Confirm::new()
         .with_prompt(format!("Uninstall {}?", software.name))
         .default(false)
@@ -651,36 +681,27 @@ fn uninstall_software(
     }
 
     let shared_path = database.installations.iter().any(|item| {
-        item.id != software.id
-            && item.bin_path.eq_ignore_ascii_case(&installed.bin_path)
+        item.id != software.id && item.bin_path.eq_ignore_ascii_case(&installed.bin_path)
     });
-
     if !shared_path {
         modify_user_path(Path::new(&installed.bin_path), false)?;
     }
-
     let directory = PathBuf::from(&installed.install_path);
-
-    if directory.exists() {
-        fs::remove_dir_all(&directory)?;
-    }
+    if directory.exists() { fs::remove_dir_all(directory)?; }
 
     let old_database = database.clone();
-
     database.installations.retain(|item| item.id != software.id);
-
     if let Err(error) = save_database(database) {
         *database = old_database;
         return Err(error);
     }
-
     println!("{} has been uninstalled.", software.name);
     Ok(())
 }
 
-// ============================================================
+// -----------------------------------------------------------------------------
 // MENUS
-// ============================================================
+// -----------------------------------------------------------------------------
 
 fn software_menu(
     software: &Software,
@@ -689,85 +710,52 @@ fn software_menu(
     client: &Client,
 ) -> Result<()> {
     loop {
-        let installed = database.installations
-            .iter()
-            .find(|item| item.id == software.id);
-
-        println!(
-            "\n{} - {}",
-            software.name, software.description
-        );
-
+        let installed = database.installations.iter().find(|item| item.id == software.id);
+        println!("\n{} ({})", software.name, software.repository);
         println!(
             "{}",
             installed
                 .map(|item| format!("Installed: v{}", item.version))
-                .unwrap_or_else(|| "Not installed".into())
+                .unwrap_or_else(|| "Not installed".to_string())
         );
-
-        let options = [
-            "Install / Change version",
-            "Uninstall",
-            "Back",
-        ];
-
         match Select::new()
             .with_prompt("Choose an action")
-            .items(options)
+            .items(["Install / Change version", "Uninstall", "Back"])
             .default(0)
             .interact()?
         {
-            0 => {
-                if let Err(error) = install_software(
-                    software, database, cache, client
-                ) {
-                    eprintln!("\nInstallation failed: {:#}", error);
-                }
-            }
-            1 => {
-                if let Err(error) = uninstall_software(software, database) {
-                    eprintln!("\nUninstallation failed: {:#}", error);
-                }
-            }
+            0 => if let Err(error) = install_software(software, database, cache, client) {
+                eprintln!("\nInstallation failed: {:#}", error);
+            },
+            1 => if let Err(error) = uninstall_software(software, database) {
+                eprintln!("\nUninstallation failed: {:#}", error);
+            },
             _ => break,
         }
     }
-
     Ok(())
 }
 
 fn run() -> Result<()> {
-    let config = load_config()?;
-    let mut database = load_database()?;
-
-    // One HTTP client is reused throughout the program.
     let client = create_client()?;
+    let mut repositories = load_repositories()?;
+    configure_repositories(&mut repositories)?;
+    let mut software_list = build_software(&repositories)?;
+    let mut database = load_database()?;
+    let mut cache = initialize_cache(&software_list, &client)?;
 
-    // GitHub is accessed automatically only on the first run.
-    let mut cache = initialize_cache(&config, &client)?;
-
-    println!("\n=================================");
-    println!("             CASSINI");
-    println!("        Titan / Titanium");
-    println!("=================================");
-
+    println!("\n=================================\n             CASSINI\n        Titan / Titanium\n=================================");
     loop {
-        let mut options: Vec<String> = config.software.iter().map(|software| {
-            match database.installations.iter()
-                .find(|item| item.id == software.id)
-            {
-                Some(item) => format!(
-                    "{} - Installed v{}",
-                    software.name, item.version
-                ),
-                None => format!("{} - Not installed", software.name),
-            }
-        }).collect();
-
-        options.extend([
-            "Refresh GitHub versions".into(),
-            "Exit".into(),
-        ]);
+        let mut options: Vec<String> = software_list
+            .iter()
+            .map(|software| {
+                match database.installations.iter().find(|item| item.id == software.id) {
+                    Some(item) => format!("{} - Installed v{}", software.name, item.version),
+                    None => format!("{} - Not installed", software.name),
+                }
+            })
+            .collect();
+        options.extend(["Change GitHub repository".to_string(), "Refresh GitHub versions".to_string(), "Exit".to_string()]);
 
         let selection = Select::new()
             .with_prompt("Select an option")
@@ -775,31 +763,38 @@ fn run() -> Result<()> {
             .default(0)
             .interact()?;
 
-        if selection < config.software.len() {
+        if selection < software_list.len() {
             if let Err(error) = software_menu(
-                &config.software[selection],
-                &mut database,
-                &cache,
-                &client,
+                &software_list[selection], &mut database, &cache, &client,
             ) {
                 eprintln!("\nError: {:#}", error);
             }
-        } else if selection == config.software.len() {
-            match refresh_cache(&config, &client) {
+        } else if selection == software_list.len() {
+            match change_repository(&mut repositories) {
+                Ok(()) => {
+                    software_list = build_software(&repositories)?;
+                    match refresh_cache(&software_list, &client) {
+                        Ok(updated) => {
+                            cache = updated;
+                            println!("Repository and version cache updated.");
+                        }
+                        Err(error) => eprintln!("Could not retrieve new releases: {:#}", error),
+                    }
+                }
+                Err(error) => eprintln!("Could not change repository: {:#}", error),
+            }
+        } else if selection == software_list.len() + 1 {
+            match refresh_cache(&software_list, &client) {
                 Ok(updated) => {
                     cache = updated;
-                    println!("The local version list has been updated.");
+                    println!("Version cache updated.");
                 }
-                Err(error) => {
-                    eprintln!("Could not refresh versions: {:#}", error);
-                    println!("Your previous cache has been retained.");
-                }
+                Err(error) => eprintln!("Could not refresh versions: {:#}", error),
             }
         } else {
             break;
         }
     }
-
     println!("\nThank you for using Cassini.");
     Ok(())
 }
@@ -810,7 +805,6 @@ fn main() {
         std::process::exit(1);
     }
 }
-
 /*
 It takes a version tag of "titan-v{1.0.0}" and name "titan-{windows-x64}.zip" for example
 (the braces means it can be replaced for a different version or OS)

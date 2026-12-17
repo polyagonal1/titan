@@ -308,7 +308,7 @@ fn contains(value: &str, part: &str) -> bool {
         .any(|window| window.eq_ignore_ascii_case(part.as_bytes()))
 }
 
-fn choose_asset(assets: &[GithubAsset], architecture: &str) -> Option<&GithubAsset> {
+fn choose_asset<'a>(assets: &'a [GithubAsset], architecture: &str) -> Option<&'a GithubAsset> {
     let markers: &[&str] = match architecture {
         "x86_64" => &["x86_64", "x86-64", "amd64", "x64", "win64"],
         "aarch64" => &["aarch64", "arm64", "arm-64"],
@@ -720,7 +720,7 @@ fn software_menu(
         );
         match Select::new()
             .with_prompt("Choose an action")
-            .items(["Install / Change version", "Uninstall", "Back"])
+            .items(&["Install / Change version", "Uninstall", "Back"])
             .default(0)
             .interact()?
         {

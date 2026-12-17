@@ -1,0 +1,2 @@
+print This runs!
+print This means that the compiler can compile and doesn't have any backend errors

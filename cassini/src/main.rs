@@ -1,4 +1,3 @@
-//Info at EOF
 use anyhow::{bail, Context, Result};
 use dialoguer::{Confirm, Input, Select};
 use reqwest::blocking::Client;
@@ -12,10 +11,11 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+#[cfg(windows)]
 use winreg::{enums::*, RegKey};
 use zip::ZipArchive;
 
-const PRODUCTS: &[(&str, &str)] = &[("titan", "polyagonal1/titan"), ("titanium", "polyagonal/titanium")];
+const PRODUCTS: &[(&str, &str)] = &[("titan", "Titan"), ("titanium", "Titanium")];
 
 type RepositoryStore = HashMap<String, String>;
 type VersionCache = HashMap<String, Vec<AvailableVersion>>;
@@ -66,17 +66,36 @@ struct InstalledSoftware {
 // -----------------------------------------------------------------------------
 
 fn data_dir() -> Result<PathBuf> {
-    let path = PathBuf::from(env::var("LOCALAPPDATA").context("LOCALAPPDATA not found")?)
-        .join("Cassini");
+    #[cfg(windows)]
+    let base = PathBuf::from(env::var("LOCALAPPDATA").context("LOCALAPPDATA not found")?);
+
+    #[cfg(target_os = "macos")]
+    let base = PathBuf::from(env::var("HOME").context("HOME not found")?)
+        .join("Library")
+        .join("Application Support");
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let base = env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local").join("share")))
+        .context("Neither XDG_DATA_HOME nor HOME is set")?;
+
+    let path = base.join("Cassini");
     fs::create_dir_all(&path)?;
     Ok(path)
 }
 
 fn install_path(id: &str) -> Result<PathBuf> {
-    Ok(PathBuf::from(env::var("LOCALAPPDATA")?)
+    #[cfg(windows)]
+    let path = PathBuf::from(env::var("LOCALAPPDATA").context("LOCALAPPDATA not found")?)
         .join("Programs")
         .join("Cassini")
-        .join(id))
+        .join(id);
+
+    #[cfg(unix)]
+    let path = data_dir()?.join("Programs").join(id);
+
+    Ok(path)
 }
 
 fn json_path(name: &str) -> Result<PathBuf> {
@@ -308,38 +327,36 @@ fn contains(value: &str, part: &str) -> bool {
         .any(|window| window.eq_ignore_ascii_case(part.as_bytes()))
 }
 
-fn choose_asset<'a>(assets: &'a [GithubAsset], architecture: &str) -> Option<&'a GithubAsset> {
-    let markers: &[&str] = match architecture {
-        "x86_64" => &["x86_64", "x86-64", "amd64", "x64", "win64"],
+fn choose_asset(assets: &[GithubAsset], architecture: &str, operating_system: &str) -> Option<&GithubAsset> {
+    let architecture_markers: &[&str] = match architecture {
+        "x86_64" => &["x86_64", "x86-64", "amd64", "x64"],
         "aarch64" => &["aarch64", "arm64", "arm-64"],
         _ => return None,
     };
+    let platform_markers: &[&str] = match operating_system {
+        "windows" => &["windows", "win32", "win64", "win-"],
+        "linux" => &["linux"],
+        "macos" => &["macos", "darwin", "osx", "mac-"],
+        _ => return None,
+    };
+    let other_platform_markers: &[&str] = match operating_system {
+        "windows" => &["linux", "darwin", "macos", "osx"],
+        "linux" => &["windows", "win32", "win64", "darwin", "macos", "osx"],
+        "macos" => &["windows", "win32", "win64", "linux"],
+        _ => &[],
+    };
+
     let candidates: Vec<&GithubAsset> = assets
         .iter()
         .filter(|asset| {
             asset.name.len() >= 4
                 && asset.name.as_bytes()[asset.name.len() - 4..].eq_ignore_ascii_case(b".zip")
-                && !["linux", "darwin", "macos", "osx", "freebsd"]
-                    .iter()
-                    .any(|platform| contains(&asset.name, platform))
-                && markers.iter().any(|marker| contains(&asset.name, marker))
+                && platform_markers.iter().any(|marker| contains(&asset.name, marker))
+                && !other_platform_markers.iter().any(|marker| contains(&asset.name, marker))
+                && architecture_markers.iter().any(|marker| contains(&asset.name, marker))
         })
         .collect();
-
-    if candidates.len() == 1 {
-        return candidates.first().copied();
-    }
-
-    let windows: Vec<&GithubAsset> = candidates
-        .iter()
-        .copied()
-        .filter(|asset| {
-            ["windows", "win32", "win64", "win-"]
-                .iter()
-                .any(|marker| contains(&asset.name, marker))
-        })
-        .collect();
-    (windows.len() == 1).then(|| windows[0])
+    (candidates.len() == 1).then(|| candidates[0])
 }
 
 fn cache_key(software: &Software) -> String {
@@ -353,8 +370,12 @@ fn discover_versions(
 ) -> Result<Vec<AvailableVersion>> {
     println!("Checking {} releases ({})...", software.name, software.repository);
     let architecture = env::consts::ARCH;
+    let operating_system = env::consts::OS;
     if !matches!(architecture, "x86_64" | "aarch64") {
-        bail!("Unsupported Windows architecture: {}", architecture);
+        bail!("Unsupported CPU architecture: {}", architecture);
+    }
+    if !matches!(operating_system, "windows" | "linux" | "macos") {
+        bail!("Unsupported operating system: {}", operating_system);
     }
 
     let mut versions = Vec::new();
@@ -368,7 +389,7 @@ fn discover_versions(
         let Some(version) = parse_version(&release.tag_name) else {
             continue;
         };
-        let Some(asset) = choose_asset(&release.assets, architecture) else {
+        let Some(asset) = choose_asset(&release.assets, architecture, operating_system) else {
             continue;
         };
 
@@ -385,8 +406,10 @@ fn discover_versions(
     versions.sort_by(|a, b| b.version.cmp(&a.version));
     if versions.is_empty() {
         bail!(
-            "No compatible stable Windows ZIP releases found for {}. Check its release tags and asset filenames.",
-            software.name
+            "No compatible stable ZIP releases found for {} on {} ({}). Check that the release provides a matching ZIP asset.",
+            software.name,
+            operating_system,
+            architecture
         );
     }
     Ok(versions)
@@ -474,14 +497,6 @@ fn find_binary_directory(data: &[u8], product_name: &str) -> Result<PathBuf> {
     for index in 0..archive.len() {
         let entry = archive.by_index(index)?;
         let Some(path) = entry.enclosed_name() else { continue };
-        let is_exe = path
-            .extension()
-            .map(|extension| extension.to_string_lossy().eq_ignore_ascii_case("exe"))
-            .unwrap_or(false);
-        if entry.is_dir() || !is_exe {
-            continue;
-        }
-
         let stem = path.file_stem().unwrap_or_default().to_string_lossy();
         let stem_bytes = stem.as_bytes();
         let product_bytes = product_name.as_bytes();
@@ -489,6 +504,17 @@ fn find_binary_directory(data: &[u8], product_name: &str) -> Result<PathBuf> {
             || (stem_bytes.len() > product_bytes.len()
                 && stem_bytes[..product_bytes.len()].eq_ignore_ascii_case(product_bytes)
                 && matches!(stem_bytes[product_bytes.len()], b'-' | b'_'));
+
+        #[cfg(windows)]
+        let is_executable = path
+            .extension()
+            .map(|extension| extension.to_string_lossy().eq_ignore_ascii_case("exe"))
+            .unwrap_or(false);
+        #[cfg(unix)]
+        let is_executable = entry.unix_mode().is_some_and(|mode| mode & 0o111 != 0) || matches_name;
+        if entry.is_dir() || !is_executable {
+            continue;
+        }
         executables.push((
             path.to_path_buf(),
             path.parent().unwrap_or(Path::new("")).to_path_buf(),
@@ -497,7 +523,7 @@ fn find_binary_directory(data: &[u8], product_name: &str) -> Result<PathBuf> {
     }
 
     if executables.is_empty() {
-        bail!("The ZIP contains no .exe files; Cassini cannot add its executable directory to PATH.");
+        bail!("The ZIP contains no executable files that Cassini can identify for this platform.");
     }
 
     let mut directories: Vec<PathBuf> = executables
@@ -546,23 +572,31 @@ fn extract_zip(data: &[u8], destination: &Path) -> Result<()> {
             if let Some(parent) = output.parent() {
                 fs::create_dir_all(parent)?;
             }
-            io::copy(&mut entry, &mut File::create(output)?)?;
+            #[cfg(unix)]
+            let unix_mode = entry.unix_mode();
+            io::copy(&mut entry, &mut File::create(&output)?)?;
+            #[cfg(unix)]
+            if let Some(mode) = unix_mode {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&output, fs::Permissions::from_mode(mode & 0o777))?;
+            }
         }
     }
     Ok(())
 }
 
 // -----------------------------------------------------------------------------
-// WINDOWS USER PATH
+// CROSS-PLATFORM USER PATH
 // -----------------------------------------------------------------------------
 
+#[cfg(windows)]
 fn modify_user_path(directory: &Path, add: bool) -> Result<bool> {
     let environment = RegKey::predef(HKEY_CURRENT_USER)
         .create_subkey("Environment")?
         .0;
     let target = directory.to_string_lossy().into_owned();
     let current: String = environment.get_value("Path").unwrap_or_default();
-    let normalise = |value: &str| value.trim().trim_end_matches('\\').to_ascii_lowercase();
+    let normalise = |value: &str| value.trim().trim_end_matches(|c| c == '\\' || c == '/').to_ascii_lowercase();
     let target_key = normalise(&target);
     let mut entries: Vec<String> = current
         .split(';')
@@ -581,6 +615,93 @@ fn modify_user_path(directory: &Path, add: bool) -> Result<bool> {
     environment.set_value("Path", &entries.join(";"))?;
     println!("{} PATH: {}", if add { "Added to" } else { "Removed from" }, target);
     Ok(true)
+}
+
+#[cfg(unix)]
+fn modify_user_path(directory: &Path, add: bool) -> Result<bool> {
+    let home = PathBuf::from(env::var("HOME").context("HOME not found")?);
+    let shell = env::var("SHELL").unwrap_or_default();
+    let shell_name = Path::new(&shell)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("sh");
+
+    let config = match shell_name {
+        "fish" => {
+            let directory = home.join(".config").join("fish").join("conf.d");
+            fs::create_dir_all(&directory)?;
+            directory.join("cassini.fish")
+        }
+        "zsh" => home.join(".zshrc"),
+        "bash" => home.join(".bashrc"),
+        _ => home.join(".profile"),
+    };
+
+    let target = directory.to_string_lossy().into_owned();
+    // Each Cassini-managed entry is tagged so uninstalling one product cannot
+    // remove PATH entries belonging to another product.
+    let marker = format!("# cassini-path:{}", target);
+    let existing = fs::read_to_string(&config).unwrap_or_default();
+    let lines: Vec<&str> = existing.lines().collect();
+    let present = lines.iter().any(|line| line.trim_end() == marker);
+
+    if add {
+        if present {
+            return Ok(false);
+        }
+        let escaped = target
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('$', "\\$")
+            .replace('`', "\\`");
+        let command = if shell_name == "fish" {
+            // Fish supports quoted paths and fish_add_path is idempotent.
+            let fish_path = target.replace('\\', "\\\\").replace('\'', "\\'");
+            format!("fish_add_path -- '{}'", fish_path)
+        } else {
+            format!("export PATH=\"$PATH:{}\"", escaped)
+        };
+        let mut output = existing;
+        if !output.is_empty() && !output.ends_with('\n') {
+            output.push('\n');
+        }
+        output.push_str(&marker);
+        output.push('\n');
+        output.push_str(&command);
+        output.push('\n');
+        if let Some(parent) = config.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&config, output)?;
+    } else {
+        if !present {
+            return Ok(false);
+        }
+        let mut output = String::new();
+        let mut skip_command = false;
+        for line in lines {
+            if line.trim_end() == marker {
+                skip_command = true;
+                continue;
+            }
+            if skip_command {
+                skip_command = false;
+                continue;
+            }
+            output.push_str(line);
+            output.push('\n');
+        }
+        fs::write(&config, output)?;
+    }
+
+    println!("{} PATH in {}: {}", if add { "Added to" } else { "Removed from" }, config.display(), target);
+    println!("Restart your terminal (or source the shell configuration) to apply the change.");
+    Ok(true)
+}
+
+#[cfg(not(any(windows, unix)))]
+fn modify_user_path(_directory: &Path, _add: bool) -> Result<bool> {
+    bail!("Automatic PATH management is not supported on this operating system.");
 }
 
 // -----------------------------------------------------------------------------
@@ -720,7 +841,7 @@ fn software_menu(
         );
         match Select::new()
             .with_prompt("Choose an action")
-            .items(&["Install / Change version", "Uninstall", "Back"])
+            .items(["Install / Change version", "Uninstall", "Back"])
             .default(0)
             .interact()?
         {
@@ -805,13 +926,3 @@ fn main() {
         std::process::exit(1);
     }
 }
-/*
-It takes a version tag of "titan-v{1.0.0}" and name "titan-{windows-x64}.zip" for example
-(the braces means it can be replaced for a different version or OS)
-
-Cassini reads .zip files for easy downloading
-
-Due to the using the Github API for reading versions, there is a limit to the amount of requests(60/h i think).
-
-Please test because i can't run rust
-*/
